@@ -1,0 +1,276 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/claude/assistant app/src/main/res/values app/src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Claude"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.claude.assistant"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.claude.assistant"; minSdk = 26; targetSdk = 33; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+              <application android:label="@string/app_name" android:icon="@android:drawable/ic_btn_speak_now" android:usesCleartextTraffic="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+                  <service android:name=".AssistantService" android:foregroundServiceType="microphone" android:exported="false"/>
+                  <service android:name=".Access" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="app_name">Клод помощник</string>
+          <string name="acc_desc">Позволяет Клоду открывать приложения, закрывать вкладки и печатать за вас</string></resources>
+          EOF
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask" android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true" android:description="@string/acc_desc" />
+          EOF
+          cat > app/src/main/java/com/claude/assistant/MainActivity.kt <<'EOF'
+          package com.claude.assistant
+          import android.Manifest
+          import android.app.Activity
+          import android.content.*
+          import android.graphics.*
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import kotlin.concurrent.thread
+
+          class Spiral(c: Context) : View(c) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 120, 0); style = Paint.Style.STROKE; strokeWidth = 7f; strokeCap = Paint.Cap.ROUND }
+              var on = false
+              private var a = 0f
+              override fun onDraw(c: Canvas) {
+                  val cx = width / 2f; val cy = height / 2f; val r = minOf(cx, cy) * 0.9f
+                  a += if (on) 4f else 1f
+                  c.rotate(a, cx, cy)
+                  val path = Path(); var t = 0f
+                  while (t < 6.28f * 5) { val rr = r * t / (6.28f * 5); val x = cx + rr * Math.cos(t.toDouble()).toFloat(); val y = cy + rr * Math.sin(t.toDouble()).toFloat(); if (t == 0f) path.moveTo(x, y) else path.lineTo(x, y); t += 0.08f }
+                  p.alpha = if (on) 255 else 150
+                  c.drawPath(path, p); postInvalidateOnAnimation()
+              }
+          }
+
+          class MainActivity : Activity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val prefs = getSharedPreferences("k", 0)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); gravity = Gravity.CENTER; setPadding(40, 40, 40, 40) }
+                  val title = TextView(this).apply { text = "Клод помощник"; setTextColor(Color.rgb(255, 120, 0)); textSize = 26f; gravity = Gravity.CENTER }
+                  val weather = TextView(this).apply { text = "Погода..."; setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER }
+                  val sp = Spiral(this)
+                  val key = EditText(this).apply { hint = "Claude API ключ"; setHintTextColor(Color.GRAY); setTextColor(Color.WHITE); setText(prefs.getString("key", "")); setSingleLine() }
+                  val acc = Button(this).apply { text = "Включить службу доступности"; setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }
+                  val bat = Button(this).apply { text = "Батарея: без ограничений"; setOnClickListener { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } }
+                  root.addView(title); root.addView(weather)
+                  root.addView(sp, LinearLayout.LayoutParams(700, 700))
+                  root.addView(key); root.addView(acc); root.addView(bat)
+                  setContentView(root)
+                  sp.setOnClickListener {
+                      prefs.edit().putString("key", key.text.toString().trim()).apply()
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+                          Toast.makeText(this, "Разреши микрофон и нажми на спираль ещё раз", Toast.LENGTH_LONG).show()
+                      } else {
+                          val i = Intent(this, AssistantService::class.java)
+                          try {
+                              sp.on = !sp.on
+                              if (sp.on) startForegroundService(i) else stopService(i)
+                          } catch (e: Exception) { sp.on = false; Toast.makeText(this, "Ошибка: ${e.message}", Toast.LENGTH_LONG).show() }
+                      }
+                  }
+                  thread { try { val w = Weather.get(this); runOnUiThread { weather.text = w ?: "Погода: нет данных" } } catch (e: Throwable) {} }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/claude/assistant/Weather.kt <<'EOF'
+          package com.claude.assistant
+          import android.content.Context
+          import android.location.LocationManager
+          import org.json.JSONObject
+          import java.net.URL
+
+          object Weather {
+              fun get(c: Context): String? = try {
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  val l = lm.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }.maxByOrNull { it.time }
+                  val lat = l?.latitude ?: 43.24; val lon = l?.longitude ?: 76.89
+                  val j = JSONObject(URL("https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true").readText()).getJSONObject("current_weather")
+                  "${j.getDouble("temperature").toInt()}°C, ветер ${j.getDouble("windspeed").toInt()} км/ч"
+              } catch (e: Exception) { null }
+          }
+          EOF
+          cat > app/src/main/java/com/claude/assistant/Brain.kt <<'EOF'
+          package com.claude.assistant
+          import android.content.Context
+          import org.json.*
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Brain {
+              private const val SYS = "Ты Клод, голосовой ассистент в стиле Джарвиса из Железного человека. Отвечай по-русски кратко, вежливо, обращайся 'сэр'. " +
+                  "Верни ТОЛЬКО JSON без markdown: {\"say\":\"что сказать\",\"action\":\"none|open_app|close_app|close_tab|type_text|home|back|weather\",\"arg\":\"название приложения или текст\"}"
+              fun ask(c: Context, text: String): JSONObject = try {
+                  val key = c.getSharedPreferences("k", 0).getString("key", "") ?: ""
+                  val con = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                  con.requestMethod = "POST"; con.doOutput = true
+                  con.setRequestProperty("x-api-key", key); con.setRequestProperty("anthropic-version", "2023-06-01"); con.setRequestProperty("content-type", "application/json")
+                  val body = JSONObject().put("model", "claude-haiku-5-5").put("max_tokens", 300).put("system", SYS)
+                      .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", text)))
+                  con.outputStream.write(body.toString().toByteArray())
+                  val out = JSONObject(con.inputStream.bufferedReader().readText()).getJSONArray("content").getJSONObject(0).getString("text")
+                  JSONObject(out.substring(out.indexOf('{'), out.lastIndexOf('}') + 1))
+              } catch (e: Exception) { JSONObject().put("say", "Ошибка связи, сэр. Проверьте API ключ.").put("action", "none") }
+          }
+          EOF
+          cat > app/src/main/java/com/claude/assistant/Access.kt <<'EOF'
+          package com.claude.assistant
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.accessibility.*
+
+          class Access : AccessibilityService() {
+              companion object { var i: Access? = null }
+              override fun onServiceConnected() { i = this }
+              override fun onDestroy() { i = null; super.onDestroy() }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun open(name: String): Boolean {
+                  val pm = packageManager
+                  val l = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  val a = l.firstOrNull { it.loadLabel(pm).toString().contains(name, true) } ?: return false
+                  startActivity(pm.getLaunchIntentForPackage(a.activityInfo.packageName)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return false)
+                  return true
+              }
+              fun closeApp() { performGlobalAction(GLOBAL_ACTION_RECENTS); Thread.sleep(700); performGlobalAction(GLOBAL_ACTION_BACK); performGlobalAction(GLOBAL_ACTION_HOME) }
+              fun closeTab() {
+                  val r = rootInActiveWindow ?: return
+                  for (t in listOf("Close tab", "Закрыть вкладку", "Закрыть")) {
+                      val n = r.findAccessibilityNodeInfosByText(t).firstOrNull()
+                      if (n != null) { var x: AccessibilityNodeInfo? = n; while (x != null && !x.isClickable) x = x.parent; x?.performAction(AccessibilityNodeInfo.ACTION_CLICK); return }
+                  }
+                  performGlobalAction(GLOBAL_ACTION_BACK)
+              }
+              fun type(t: String) {
+                  val f = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+                  val cur = f.text?.toString() ?: ""
+                  f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cur + t) })
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/claude/assistant/AssistantService.kt <<'EOF'
+          package com.claude.assistant
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.*
+          import java.util.Locale
+          import kotlin.concurrent.thread
+
+          class AssistantService : Service(), TextToSpeech.OnInitListener {
+              private lateinit var tts: TextToSpeech
+              private var sr: SpeechRecognizer? = null
+              private val h = Handler(Looper.getMainLooper())
+
+              override fun onBind(i: Intent?) = null
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("c", "Клод", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "c").setContentTitle("Клод слушает").setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  tts = TextToSpeech(this, this)
+                  return START_STICKY
+              }
+              override fun onInit(s: Int) {
+                  tts.language = Locale("ru"); tts.setPitch(0.6f); tts.setSpeechRate(0.95f)
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(u: String?) {}
+                      override fun onError(u: String?) { h.post { listen() } }
+                      override fun onDone(u: String?) { h.post { listen() } }
+                  })
+                  say("Системы запущены, сэр. Я слушаю.")
+              }
+              private fun say(t: String) { tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u") }
+              private fun listen() {
+                  sr?.destroy(); sr = SpeechRecognizer.createSpeechRecognizer(this)
+                  sr?.setRecognitionListener(object : RecognitionListener {
+                      override fun onResults(r: Bundle?) {
+                          val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (t.isNullOrBlank()) listen() else thread { val j = Brain.ask(this@AssistantService, t); h.post { act(j.optString("action"), j.optString("arg"), j.optString("say")) } }
+                      }
+                      override fun onError(e: Int) { h.postDelayed({ listen() }, 800) }
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(p: Bundle?) {}
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                  })
+                  sr?.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU"))
+              }
+              private fun act(a: String, arg: String, s: String) {
+                  val acc = Access.i
+                  if (acc == null && a != "none" && a != "weather") { say("Включите службу доступности, сэр."); return }
+                  when (a) {
+                      "open_app" -> if (!acc!!.open(arg)) { say("Не нашёл приложение $arg, сэр."); return }
+                      "close_app" -> acc!!.closeApp()
+                      "close_tab" -> acc!!.closeTab()
+                      "type_text" -> acc!!.type(arg)
+                      "home" -> acc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+                      "back" -> acc!!.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                      "weather" -> { thread { val w = Weather.get(this); h.post { say("$s ${w ?: "Данных о погоде нет."}") } }; return }
+                  }
+                  say(s.ifBlank { "Готово, сэр." })
+              }
+              override fun onDestroy() { sr?.destroy(); tts.shutdown(); super.onDestroy() }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: Claude-APK, path: app/build/outputs/apk/debug/*.apk }
